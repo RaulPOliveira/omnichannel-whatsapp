@@ -1,0 +1,705 @@
+// =============================================================================
+// Plataforma Omnichannel WhatsApp — modelo inicial do banco (Fase 1, proposta)
+// Prisma ORM 7.10.x + PostgreSQL 18
+// A URL de conexão fica em prisma.config.ts (Prisma 7), lida de variável de ambiente.
+// Convenções: tabelas e colunas em snake_case no banco (@@map / @map),
+// IDs UUID v7 gerados pela aplicação, datas em UTC (timestamptz).
+// =============================================================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// -----------------------------------------------------------------------------
+// Enums
+// -----------------------------------------------------------------------------
+
+/// Os cinco estados do atendimento definidos no requisito.
+enum TicketState {
+  BOT_ATIVO
+  BOT_DESATIVADO
+  ATENDIMENTO_HUMANO
+  AGUARDANDO_ATENDENTE
+  ATENDIMENTO_FINALIZADO
+}
+
+enum ConnectionStatus {
+  CREATED // instância criada, nunca conectada
+  QRCODE // aguardando leitura do QR Code
+  CONNECTING
+  OPEN // conectada
+  CLOSE // desconectada
+  LOGGED_OUT
+}
+
+enum MessageDirection {
+  INBOUND // do cliente (key.fromMe = false)
+  OUTBOUND // do nosso lado (key.fromMe = true)
+}
+
+/// Quem originou uma mensagem de saída.
+enum MessageOrigin {
+  CLIENTE // mensagem recebida
+  ATENDENTE_PAINEL // enviada por um atendente pelo painel
+  ATENDENTE_CELULAR // fromMe = true que o sistema não enviou (atendente usou o aparelho)
+  BOT // resposta automática (sempre ligada a uma mensagem do cliente)
+  SISTEMA // ex.: mensagem de transferência configurada
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  DOCUMENT
+  AUDIO
+  VIDEO
+  STICKER
+  LOCATION
+  CONTACT
+  REACTION
+  OTHER
+}
+
+enum MessageStatus {
+  PENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+enum OutboundStatus {
+  QUEUED
+  SENDING
+  SENT
+  FAILED
+  BLOCKED // recusado pelas regras (BOT desligado, sem gatilho, etc.)
+}
+
+enum TagSource {
+  MANUAL
+  AUTOMATICA
+}
+
+enum AutomationRunStatus {
+  PENDING
+  RUNNING
+  REPLIED
+  HANDED_OFF // encaminhado para humano
+  SKIPPED // bot gate negou na rechecagem
+  FAILED
+}
+
+enum WebhookEventStatus {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  FAILED
+}
+
+enum GreetingPeriod {
+  MANHA
+  TARDE
+  NOITE
+}
+
+// -----------------------------------------------------------------------------
+// Usuários, permissões e departamentos
+// -----------------------------------------------------------------------------
+
+model User {
+  id            String    @id @db.Uuid
+  name          String
+  email         String    @unique
+  emailVerified Boolean   @default(false) @map("email_verified")
+  image         String?
+  active        Boolean   @default(true)
+  roleId        String    @map("role_id") @db.Uuid
+  lastLoginAt   DateTime? @map("last_login_at") @db.Timestamptz
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  role            Role              @relation(fields: [roleId], references: [id])
+  departments     UserDepartment[]
+  sessions        Session[]
+  accounts        Account[]
+  assignedTickets Ticket[]          @relation("TicketAssignee")
+  ticketEvents    TicketEvent[]
+  notes           ContactNote[]
+  sentOutbound    OutboundMessage[]
+  auditLogs       AuditLog[]
+
+  @@map("users")
+}
+
+// Sessões e contas no formato esperado pelo Better Auth (adaptador Prisma).
+// Os nomes exatos serão gerados pelo CLI do Better Auth na Fase 4.
+model Session {
+  id        String   @id
+  userId    String   @map("user_id") @db.Uuid
+  token     String   @unique
+  expiresAt DateTime @map("expires_at") @db.Timestamptz
+  ipAddress String?  @map("ip_address")
+  userAgent String?  @map("user_agent")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+model Account {
+  id                    String    @id
+  userId                String    @map("user_id") @db.Uuid
+  accountId             String    @map("account_id")
+  providerId            String    @map("provider_id")
+  password              String? // hash (argon2/scrypt), nunca texto puro
+  accessToken           String?   @map("access_token")
+  refreshToken          String?   @map("refresh_token")
+  idToken               String?   @map("id_token")
+  accessTokenExpiresAt  DateTime? @map("access_token_expires_at") @db.Timestamptz
+  refreshTokenExpiresAt DateTime? @map("refresh_token_expires_at") @db.Timestamptz
+  scope                 String?
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("accounts")
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime @map("expires_at") @db.Timestamptz
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@index([identifier])
+  @@map("verifications")
+}
+
+/// Perfis: Administrador, Supervisor, Atendente comercial, Atendente de pós-venda (+ futuros).
+model Role {
+  id          String           @id @db.Uuid
+  key         String           @unique // ex.: ADMIN, SUPERVISOR, ATENDENTE_COMERCIAL, ATENDENTE_POS_VENDA
+  name        String
+  isSystem    Boolean          @default(false) @map("is_system")
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  users       User[]
+  permissions RolePermission[]
+
+  @@map("roles")
+}
+
+/// Permissões granulares, ex.: "tickets.transfer", "bot.global.toggle", "instances.manage".
+model Permission {
+  id          String           @id @db.Uuid
+  key         String           @unique
+  description String
+  roles       RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String     @map("role_id") @db.Uuid
+  permissionId String     @map("permission_id") @db.Uuid
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model Department {
+  id        String   @id @db.Uuid
+  name      String   @unique // Comercial, Pós-venda, Administrativo, Suporte técnico
+  color     String?
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  users     UserDepartment[]
+  instances WhatsappInstance[]
+  tickets   Ticket[]
+  contacts  Contact[]
+
+  @@map("departments")
+}
+
+model UserDepartment {
+  userId       String     @map("user_id") @db.Uuid
+  departmentId String     @map("department_id") @db.Uuid
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+
+  @@id([userId, departmentId])
+  @@map("user_departments")
+}
+
+// -----------------------------------------------------------------------------
+// Configurações globais (inclui a chave GLOBAL do BOT)
+// -----------------------------------------------------------------------------
+
+/// Linha única (id = 1).
+model GlobalSettings {
+  id                   Int      @id @default(1)
+  botEnabled           Boolean  @default(false) @map("bot_enabled") // controle GLOBAL
+  timezone             String   @default("America/Sao_Paulo")
+  inboundMaxAgeSeconds Int      @default(600) @map("inbound_max_age_seconds") // mensagens mais antigas não acionam o BOT
+  debounceSeconds      Int      @default(15) @map("debounce_seconds") // janela de agrupamento
+  pauseBotOnPhoneReply Boolean  @default(true) @map("pause_bot_on_phone_reply") // fromMe externo => ATENDIMENTO_HUMANO
+  dataRetentionDays    Int?     @map("data_retention_days") // LGPD: null = sem expurgo automático
+  updatedAt            DateTime @updatedAt @map("updated_at") @db.Timestamptz
+  updatedById          String?  @map("updated_by_id") @db.Uuid
+
+  @@map("global_settings")
+}
+
+// -----------------------------------------------------------------------------
+// Números de WhatsApp (instâncias da Evolution API)
+// -----------------------------------------------------------------------------
+
+model WhatsappInstance {
+  id               String           @id @db.Uuid
+  name             String // nome de identificação
+  evolutionName    String           @unique @map("evolution_name") // instanceName na Evolution
+  evolutionId      String?          @unique @map("evolution_id") // instanceId retornado pela Evolution
+  phoneNumber      String?          @map("phone_number") // E.164, preenchido após conectar
+  departmentId     String?          @map("department_id") @db.Uuid
+  connectionStatus ConnectionStatus @default(CREATED) @map("connection_status")
+  botEnabled       Boolean          @default(false) @map("bot_enabled") // controle POR NÚMERO
+  /// Segredo usado como jwt_key no webhook desta instância (guardado criptografado).
+  webhookSecretEnc String           @map("webhook_secret_enc")
+  /// Configurações individuais: horário de atendimento, limites de envio, mensagens, etc.
+  settings         Json             @default("{}")
+  lastConnectedAt  DateTime?        @map("last_connected_at") @db.Timestamptz
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt        DateTime?        @map("deleted_at") @db.Timestamptz
+
+  department     Department?             @relation(fields: [departmentId], references: [id])
+  connectionLogs InstanceConnectionLog[]
+  conversations  Conversation[]
+  messages       Message[]
+  webhookEvents  WebhookEvent[]
+  outbound       OutboundMessage[]
+
+  @@map("whatsapp_instances")
+}
+
+/// Histórico de conexão (CONNECTION_UPDATE / QRCODE_UPDATED).
+model InstanceConnectionLog {
+  id         String           @id @db.Uuid
+  instanceId String           @map("instance_id") @db.Uuid
+  status     ConnectionStatus
+  reason     String?
+  raw        Json?
+  createdAt  DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  instance WhatsappInstance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+
+  @@index([instanceId, createdAt(sort: Desc)])
+  @@map("instance_connection_logs")
+}
+
+// -----------------------------------------------------------------------------
+// Clientes
+// -----------------------------------------------------------------------------
+
+model Contact {
+  id             String    @id @db.Uuid
+  name           String?
+  pushName       String?   @map("push_name") // nome exibido no WhatsApp
+  phoneE164      String?   @unique @map("phone_e164") // chave de deduplicação
+  waLid          String?   @unique @map("wa_lid") // identificador @lid, quando houver
+  email          String?
+  company        String?
+  /// CPF/CNPJ criptografado (AES-256-GCM na aplicação) + hash para busca exata.
+  documentEnc    String?   @map("document_enc")
+  documentHash   String?   @unique @map("document_hash")
+  origin         String? // origem do contato
+  firstContactAt DateTime  @default(now()) @map("first_contact_at") @db.Timestamptz
+  lastContactAt  DateTime? @map("last_contact_at") @db.Timestamptz
+  departmentId   String?   @map("department_id") @db.Uuid // departamento principal
+  ownerId        String?   @map("owner_id") @db.Uuid // responsável pelo cliente
+  notes          String? // observações gerais
+  anonymizedAt   DateTime? @map("anonymized_at") @db.Timestamptz // LGPD
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  department    Department?    @relation(fields: [departmentId], references: [id])
+  conversations Conversation[]
+  tags          ContactTag[]
+  contactNotes  ContactNote[]
+
+  @@index([lastContactAt(sort: Desc)])
+  @@map("contacts")
+}
+
+model ContactNote {
+  id        String   @id @db.Uuid
+  contactId String   @map("contact_id") @db.Uuid
+  ticketId  String?  @map("ticket_id") @db.Uuid
+  authorId  String   @map("author_id") @db.Uuid
+  body      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  contact Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  author  User    @relation(fields: [authorId], references: [id])
+
+  @@index([contactId, createdAt(sort: Desc)])
+  @@map("contact_notes")
+}
+
+// -----------------------------------------------------------------------------
+// TAGs
+// -----------------------------------------------------------------------------
+
+model Tag {
+  id          String       @id @db.Uuid
+  name        String       @unique
+  color       String // hex, ex.: #22c55e
+  description String?
+  isSystem    Boolean      @default(false) @map("is_system") // TAGs iniciais
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime     @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt   DateTime?    @map("deleted_at") @db.Timestamptz
+  contacts    ContactTag[]
+
+  @@map("tags")
+}
+
+model ContactTag {
+  contactId   String    @map("contact_id") @db.Uuid
+  tagId       String    @map("tag_id") @db.Uuid
+  source      TagSource @default(MANUAL)
+  appliedById String?   @map("applied_by_id") @db.Uuid // null quando automática
+  appliedAt   DateTime  @default(now()) @map("applied_at") @db.Timestamptz
+
+  contact Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  tag     Tag     @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([contactId, tagId])
+  @@index([tagId])
+  @@map("contact_tags")
+}
+
+// -----------------------------------------------------------------------------
+// Conversas, atendimentos e mensagens
+// -----------------------------------------------------------------------------
+
+/// Histórico permanente entre UM cliente e UM número.
+model Conversation {
+  id                 String    @id @db.Uuid
+  instanceId         String    @map("instance_id") @db.Uuid
+  contactId          String    @map("contact_id") @db.Uuid
+  remoteJid          String    @map("remote_jid")
+  botPaused          Boolean   @default(false) @map("bot_paused") // controle POR CONVERSA
+  lastGreetingId     String?   @map("last_greeting_id") @db.Uuid // evita saudação repetida
+  lastMessageAt      DateTime? @map("last_message_at") @db.Timestamptz
+  lastMessagePreview String?   @map("last_message_preview")
+  unreadCount        Int       @default(0) @map("unread_count")
+  currentTicketId    String?   @unique @map("current_ticket_id") @db.Uuid
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  instance      WhatsappInstance @relation(fields: [instanceId], references: [id])
+  contact       Contact          @relation(fields: [contactId], references: [id])
+  currentTicket Ticket?          @relation("CurrentTicket", fields: [currentTicketId], references: [id])
+  tickets       Ticket[]         @relation("ConversationTickets")
+  messages      Message[]
+
+  @@unique([instanceId, contactId])
+  @@index([lastMessageAt(sort: Desc)])
+  @@map("conversations")
+}
+
+/// Um ciclo de atendimento: abre com o contato do cliente e termina em ATENDIMENTO_FINALIZADO.
+model Ticket {
+  id               String      @id @db.Uuid
+  number           Int         @unique @default(autoincrement()) // protocolo legível
+  conversationId   String      @map("conversation_id") @db.Uuid
+  state            TicketState
+  departmentId     String?     @map("department_id") @db.Uuid
+  assigneeId       String?     @map("assignee_id") @db.Uuid
+  openedAt         DateTime    @default(now()) @map("opened_at") @db.Timestamptz
+  firstResponseAt  DateTime?   @map("first_response_at") @db.Timestamptz // indicador
+  humanTookOverAt  DateTime?   @map("human_took_over_at") @db.Timestamptz
+  closedAt         DateTime?   @map("closed_at") @db.Timestamptz
+  closedById       String?     @map("closed_by_id") @db.Uuid
+  handledByBotOnly Boolean     @default(false) @map("handled_by_bot_only") // indicador
+  intent           String? // classificação da IA
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz
+
+  conversation   Conversation    @relation("ConversationTickets", fields: [conversationId], references: [id])
+  currentOf      Conversation?   @relation("CurrentTicket")
+  department     Department?     @relation(fields: [departmentId], references: [id])
+  assignee       User?           @relation("TicketAssignee", fields: [assigneeId], references: [id])
+  events         TicketEvent[]
+  messages       Message[]
+  automationRuns AutomationRun[]
+
+  @@index([state, departmentId])
+  @@index([assigneeId, state])
+  @@index([openedAt])
+  @@map("tickets")
+}
+
+/// Trilha de cada atendimento: quem assumiu, transferiu, pausou, retomou e finalizou.
+model TicketEvent {
+  id        String       @id @db.Uuid
+  ticketId  String       @map("ticket_id") @db.Uuid
+  type      String // STATE_CHANGED, ASSIGNED, TRANSFERRED, BOT_PAUSED, BOT_RESUMED, CLOSED, NOTE...
+  fromState TicketState? @map("from_state")
+  toState   TicketState? @map("to_state")
+  actorId   String?      @map("actor_id") @db.Uuid // null = sistema/BOT
+  actorKind String       @map("actor_kind") // USER, BOT, SYSTEM
+  data      Json? // ex.: departamento de origem e destino
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz
+
+  ticket Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  actor  User?  @relation(fields: [actorId], references: [id])
+
+  @@index([ticketId, createdAt])
+  @@map("ticket_events")
+}
+
+model Message {
+  id             String           @id @db.Uuid
+  instanceId     String           @map("instance_id") @db.Uuid
+  conversationId String           @map("conversation_id") @db.Uuid
+  ticketId       String?          @map("ticket_id") @db.Uuid
+  waMessageId    String           @map("wa_message_id") // data.key.id
+  fromMe         Boolean          @map("from_me") // data.key.fromMe, gravado como veio
+  direction      MessageDirection
+  origin         MessageOrigin
+  type           MessageType
+  body           String? // texto ou legenda
+  waTimestamp    DateTime         @map("wa_timestamp") @db.Timestamptz // messageTimestamp
+  status         MessageStatus    @default(DELIVERED)
+  quotedWaId     String?          @map("quoted_wa_id")
+  sentById       String?          @map("sent_by_id") @db.Uuid // atendente, quando houver
+  raw            Json? // payload original sem o campo apikey
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  instance     WhatsappInstance @relation(fields: [instanceId], references: [id])
+  conversation Conversation     @relation(fields: [conversationId], references: [id])
+  ticket       Ticket?          @relation(fields: [ticketId], references: [id])
+  attachments  Attachment[]
+
+  @@unique([instanceId, waMessageId]) // IDEMPOTÊNCIA camada 2
+  @@index([conversationId, waTimestamp(sort: Desc)])
+  @@index([ticketId])
+  @@map("messages")
+}
+
+model Attachment {
+  id         String   @id @db.Uuid
+  messageId  String   @map("message_id") @db.Uuid
+  mimeType   String   @map("mime_type")
+  fileName   String?  @map("file_name")
+  sizeBytes  Int?     @map("size_bytes")
+  storageKey String   @map("storage_key") // caminho no volume de mídia (ou chave S3 no futuro)
+  sha256     String?
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+  @@map("attachments")
+}
+
+/// Toda mensagem que SAI passa por aqui (única porta de saída).
+model OutboundMessage {
+  id               String         @id @db.Uuid
+  idempotencyKey   String         @unique @map("idempotency_key") // IDEMPOTÊNCIA camada 5
+  instanceId       String         @map("instance_id") @db.Uuid
+  conversationId   String         @map("conversation_id") @db.Uuid
+  ticketId         String?        @map("ticket_id") @db.Uuid
+  origin           MessageOrigin
+  /// Obrigatório para BOT/SISTEMA: a mensagem do cliente que motivou a resposta.
+  triggerMessageId String?        @map("trigger_message_id") @db.Uuid
+  automationRunId  String?        @map("automation_run_id") @db.Uuid
+  sentById         String?        @map("sent_by_id") @db.Uuid
+  payload          Json // corpo enviado à Evolution (sem segredos)
+  status           OutboundStatus @default(QUEUED)
+  blockedReason    String?        @map("blocked_reason")
+  waMessageId      String?        @map("wa_message_id") // retornado pela Evolution; reconhece o eco fromMe
+  attempts         Int            @default(0)
+  lastError        String?        @map("last_error")
+  createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz
+  sentAt           DateTime?      @map("sent_at") @db.Timestamptz
+
+  instance WhatsappInstance @relation(fields: [instanceId], references: [id])
+  sentBy   User?            @relation(fields: [sentById], references: [id])
+
+  @@index([instanceId, waMessageId])
+  @@index([status, createdAt])
+  @@map("outbound_messages")
+}
+
+// -----------------------------------------------------------------------------
+// Webhooks e automação
+// -----------------------------------------------------------------------------
+
+/// Todo webhook recebido da Evolution, gravado antes de qualquer processamento.
+model WebhookEvent {
+  id          String             @id @db.Uuid
+  instanceId  String?            @map("instance_id") @db.Uuid
+  event       String // ex.: messages.upsert
+  dedupeKey   String             @unique @map("dedupe_key") // IDEMPOTÊNCIA camada 1
+  payload     Json // sem o campo apikey
+  status      WebhookEventStatus @default(RECEIVED)
+  error       String?
+  receivedAt  DateTime           @default(now()) @map("received_at") @db.Timestamptz
+  processedAt DateTime?          @map("processed_at") @db.Timestamptz
+
+  instance WhatsappInstance? @relation(fields: [instanceId], references: [id])
+
+  @@index([status, receivedAt])
+  @@map("webhook_events")
+}
+
+/// Uma execução de automação (n8n) para UMA mensagem do cliente.
+model AutomationRun {
+  id               String              @id @db.Uuid
+  ticketId         String              @map("ticket_id") @db.Uuid
+  triggerMessageId String              @unique @map("trigger_message_id") @db.Uuid // IDEMPOTÊNCIA camada 4
+  status           AutomationRunStatus @default(PENDING)
+  n8nExecutionId   String?             @map("n8n_execution_id")
+  decision         Json? // resultado do bot gate e da classificação
+  error            String?
+  startedAt        DateTime            @default(now()) @map("started_at") @db.Timestamptz
+  finishedAt       DateTime?           @map("finished_at") @db.Timestamptz
+
+  ticket Ticket @relation(fields: [ticketId], references: [id])
+
+  @@index([status, startedAt])
+  @@map("automation_runs")
+}
+
+// -----------------------------------------------------------------------------
+// Saudações
+// -----------------------------------------------------------------------------
+
+model Greeting {
+  id        String         @id @db.Uuid
+  period    GreetingPeriod
+  text      String
+  active    Boolean        @default(true)
+  createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime       @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@unique([period, text])
+  @@map("greetings")
+}
+
+// -----------------------------------------------------------------------------
+// Inteligência artificial
+// -----------------------------------------------------------------------------
+
+/// Configuração versionada: prompt principal, personalidade, regras de encaminhamento, mensagem de transferência.
+model AiConfig {
+  id             String   @id @db.Uuid
+  version        Int      @unique
+  active         Boolean  @default(false)
+  provider       String // ex.: anthropic, openai, ...
+  model          String
+  apiKeyEnc      String?  @map("api_key_enc") // criptografada
+  systemPrompt   String   @map("system_prompt")
+  personality    String
+  routingRules   Json     @map("routing_rules")
+  handoffMessage String   @map("handoff_message")
+  minConfidence  Float    @default(0.7) @map("min_confidence")
+  createdById    String?  @map("created_by_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("ai_configs")
+}
+
+model KnowledgeArticle {
+  id           String   @id @db.Uuid
+  title        String
+  content      String
+  departmentId String?  @map("department_id") @db.Uuid
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("knowledge_articles")
+}
+
+model Faq {
+  id        String   @id @db.Uuid
+  question  String
+  answer    String
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("faqs")
+}
+
+model AiInteraction {
+  id              String   @id @db.Uuid
+  automationRunId String?  @map("automation_run_id") @db.Uuid
+  aiConfigId      String   @map("ai_config_id") @db.Uuid
+  kind            String // CLASSIFY, ANSWER
+  input           Json // já mascarado (LGPD)
+  output          Json?
+  sources         Json? // artigos/FAQs usados
+  blockedReason   String?  @map("blocked_reason")
+  latencyMs       Int?     @map("latency_ms")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([automationRunId])
+  @@map("ai_interactions")
+}
+
+// -----------------------------------------------------------------------------
+// Auditoria e integrações
+// -----------------------------------------------------------------------------
+
+model AuditLog {
+  id        String   @id @db.Uuid
+  actorId   String?  @map("actor_id") @db.Uuid
+  actorKind String   @map("actor_kind") // USER, SYSTEM, N8N
+  action    String // ex.: bot.global.disabled, contact.exported, contact.anonymized
+  entity    String
+  entityId  String?  @map("entity_id")
+  before    Json?
+  after     Json?
+  ip        String?
+  userAgent String?  @map("user_agent")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  actor User? @relation(fields: [actorId], references: [id])
+
+  @@index([entity, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+/// Tokens de serviço (ex.: n8n) com escopos; apenas o hash é guardado.
+model ServiceToken {
+  id         String    @id @db.Uuid
+  name       String    @unique
+  tokenHash  String    @unique @map("token_hash")
+  scopes     String[]
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("service_tokens")
+}

@@ -1,0 +1,50 @@
+# Caddy 2.11 — proxy INTERNO. O HTTPS termina na Cloudflare e o tráfego chega pelo
+# Cloudflare Tunnel (container cloudflared) em HTTP, dentro da rede Docker "edge".
+# O painel fica na Vercel; aqui passam só a API, o WebSocket e o editor do n8n.
+{
+	auto_https off
+	servers {
+		# o IP real do visitante vem da Cloudflare, repassado pelo cloudflared
+		trusted_proxies static private_ranges
+		client_ip_headers Cf-Connecting-IP X-Forwarded-For
+	}
+}
+
+(seguranca) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+http://{$API_DOMAIN} {
+	import seguranca
+	encode zstd gzip
+
+	# A API interna (usada só pelo n8n) e o webhook da Evolution NUNCA são públicos
+	handle /internal/* {
+		respond 404
+	}
+	handle /webhooks/* {
+		respond 404
+	}
+	# API REST e WebSocket (Socket.IO) usados pelo painel na Vercel
+	handle {
+		reverse_proxy api:3001
+	}
+}
+
+http://{$N8N_DOMAIN} {
+	import seguranca
+	# Acesso controlado pelo Cloudflare Access (login antes de chegar aqui).
+	# O n8n 3 aplica sua própria CSP: não injetar scripts nem outra CSP.
+	reverse_proxy n8n:5678
+}
+
+# Qualquer outro Host (acesso direto, varredura) é recusado
+:80 {
+	respond 404
+}

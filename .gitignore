@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.next/
+.turbo/
+coverage/
+*.log
+# segredos: NUNCA versionar
+.env
+.env.*
+!.env.example
+infra/.env
+*.key
+# arquivos gerados
+packages/db/src/generated/

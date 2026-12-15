@@ -1,0 +1,11 @@
+{
+  "name": "omnichannel-whatsapp",
+  "private": true,
+  "description": "Plataforma de atendimento omnichannel WhatsApp",
+  "packageManager": "pnpm@12.29.0",
+  "engines": { "node": ">=26" },
+  "scripts": {
+    "db:validate": "pnpm --filter @omni/db validate",
+    "db:generate": "pnpm --filter @omni/db generate"
+  }
+}

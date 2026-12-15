@@ -1,0 +1,365 @@
+# =============================================================================
+# Plataforma Omnichannel WhatsApp — Docker Compose inicial (Fase 1, proposta)
+#
+# Uso:
+#   cp .env.example .env && chmod 600 .env   # preencher TODAS as senhas
+#   docker compose up -d                      # infraestrutura (Fase 2)
+#   docker compose --profile app up -d        # + api e worker (a partir da Fase 4)
+#   O painel (Next.js) é hospedado na Vercel, fora deste Compose.
+#
+# Princípios:
+#   - versões fixadas (nunca "latest");
+#   - NENHUMA porta publicada: o acesso externo chega pelo Cloudflare Tunnel;
+#   - restart: unless-stopped + Docker habilitado no boot = sobe sozinho após reinício;
+#   - health checks em todos os serviços; depends_on espera "healthy";
+#   - dados em volumes nomeados; segredos só no .env (fora do Git).
+# =============================================================================
+
+name: omnichannel
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-restart: &default-restart
+  restart: unless-stopped
+
+services:
+  # ---------------------------------------------------------------------------
+  # Banco de dados (três bancos: omnichannel, n8n, evolution)
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:18.7-alpine
+    <<: *default-restart
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: ${POSTGRES_SUPERUSER}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD}
+      POSTGRES_DB: postgres
+      TZ: America/Sao_Paulo
+      # usados pelo script de inicialização para criar bancos e usuários separados
+      APP_DB_NAME: ${APP_DB_NAME}
+      APP_DB_USER: ${APP_DB_USER}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+      N8N_DB_NAME: ${N8N_DB_NAME}
+      N8N_DB_USER: ${N8N_DB_USER}
+      N8N_DB_PASSWORD: ${N8N_DB_PASSWORD}
+      EVOLUTION_DB_NAME: ${EVOLUTION_DB_NAME}
+      EVOLUTION_DB_USER: ${EVOLUTION_DB_USER}
+      EVOLUTION_DB_PASSWORD: ${EVOLUTION_DB_PASSWORD}
+    volumes:
+      # PostgreSQL 18+ usa /var/lib/postgresql como ponto de montagem do volume
+      - postgres_data:/var/lib/postgresql
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    shm_size: 256mb
+
+  # ---------------------------------------------------------------------------
+  # Redis (filas BullMQ, travas de idempotência, pub/sub do Socket.IO, cache da Evolution)
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:8.12.2-alpine
+    <<: *default-restart
+    logging: *default-logging
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD}
+      # BullMQ exige que chaves não sejam despejadas
+      - --maxmemory-policy
+      - noeviction
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
+  # Evolution API (conexão com o WhatsApp) — sem portas publicadas
+  # ---------------------------------------------------------------------------
+  evolution:
+    image: evoapicloud/evolution-api:v2.3.8
+    <<: *default-restart
+    logging: *default-logging
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      SERVER_TYPE: http
+      SERVER_PORT: 8080
+      SERVER_URL: http://evolution:8080
+      SERVER_DISABLE_MANAGER: "true"
+      SERVER_DISABLE_DOCS: "true"
+      # Sem "*" a Evolution recusa chamadas servidor-a-servidor (sem cabeçalho Origin).
+      # Seguro aqui: a Evolution não é exposta e nenhum navegador a acessa.
+      CORS_ORIGIN: "*"
+      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY}
+      AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES: "false"
+      LANGUAGE: pt-BR
+      DEL_INSTANCE: "false"
+      DATABASE_PROVIDER: postgresql
+      DATABASE_CONNECTION_URI: postgresql://${EVOLUTION_DB_USER}:${EVOLUTION_DB_PASSWORD}@postgres:5432/${EVOLUTION_DB_NAME}?schema=public
+      DATABASE_CONNECTION_CLIENT_NAME: omnichannel_evolution
+      DATABASE_SAVE_DATA_INSTANCE: "true"
+      DATABASE_SAVE_DATA_NEW_MESSAGE: "true"
+      DATABASE_SAVE_MESSAGE_UPDATE: "true"
+      DATABASE_SAVE_DATA_CONTACTS: "true"
+      DATABASE_SAVE_DATA_CHATS: "true"
+      DATABASE_SAVE_DATA_HISTORIC: "false"
+      CACHE_REDIS_ENABLED: "true"
+      CACHE_REDIS_URI: redis://:${REDIS_PASSWORD}@redis:6379/1
+      CACHE_REDIS_PREFIX_KEY: evolution
+      CACHE_REDIS_SAVE_INSTANCES: "false"
+      CACHE_LOCAL_ENABLED: "false"
+      # Webhooks são configurados POR INSTÂNCIA pela nossa API (POST /webhook/set/{instance}),
+      # com jwt_key próprio. O webhook global fica desligado.
+      WEBHOOK_GLOBAL_ENABLED: "false"
+      WEBHOOK_REQUEST_TIMEOUT_MS: "30000"
+      WEBHOOK_RETRY_MAX_ATTEMPTS: "10"
+      WEBHOOK_RETRY_INITIAL_DELAY_SECONDS: "5"
+      WEBHOOK_RETRY_USE_EXPONENTIAL_BACKOFF: "true"
+      WEBHOOK_RETRY_MAX_DELAY_SECONDS: "300"
+      WEBHOOK_RETRY_JITTER_FACTOR: "0.2"
+      WEBHOOK_RETRY_NON_RETRYABLE_STATUS_CODES: "400,401,403,404,422"
+      CONFIG_SESSION_PHONE_CLIENT: ${EVOLUTION_SESSION_CLIENT_NAME}
+      CONFIG_SESSION_PHONE_NAME: Chrome
+      QRCODE_LIMIT: "30"
+      LOG_LEVEL: ERROR,WARN,INFO
+      LOG_BAILEYS: error
+      LOG_COLOR: "false"
+      TELEMETRY_ENABLED: "false"
+      TZ: America/Sao_Paulo
+    volumes:
+      - evolution_instances:/evolution/instances
+    networks: [backend]
+    healthcheck:
+      # Checagem de porta TCP (a rota "/" consulta a internet e não serve como health check)
+      test: ["CMD", "node", "-e", "require('net').connect(8080,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ---------------------------------------------------------------------------
+  # n8n 3 (fluxos de automação)
+  # ---------------------------------------------------------------------------
+  n8n:
+    image: n8nio/n8n:3.6.4
+    <<: *default-restart
+    logging: *default-logging
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: ${N8N_DB_NAME}
+      DB_POSTGRESDB_USER: ${N8N_DB_USER}
+      DB_POSTGRESDB_PASSWORD: ${N8N_DB_PASSWORD}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+      N8N_HOST: ${N8N_DOMAIN}
+      N8N_PROTOCOL: https
+      N8N_PORT: 5678
+      N8N_LISTEN_ADDRESS: 0.0.0.0   # IPv4 explícito (hosts sem IPv6 falham com "::")
+      WEBHOOK_URL: https://${N8N_DOMAIN}/
+      N8N_PROXY_HOPS: 2   # Cloudflare Tunnel + Caddy
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: 336        # horas (14 dias)
+      GENERIC_TIMEZONE: America/Sao_Paulo
+      TZ: America/Sao_Paulo
+      # Usados pelos fluxos (via $env) para falar com a API interna do back-end
+      OMNI_API_BASE_URL: http://api:3001/internal/v1
+    volumes:
+      - n8n_data:/home/node/.n8n
+    networks: [backend, edge]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ---------------------------------------------------------------------------
+  # Aplicação (profile "app": só sobe quando o código existir — Fases 4 e 5)
+  # ---------------------------------------------------------------------------
+  api:
+    profiles: [app]
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+    image: omnichannel/api:${APP_VERSION}
+    command: ["node", "dist/main.js"]
+    <<: *default-restart
+    logging: *default-logging
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      PANEL_URL: ${PANEL_URL}
+      API_PUBLIC_URL: https://${API_DOMAIN}
+      AUTH_SECRET: ${AUTH_SECRET}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY}
+      EVOLUTION_API_KEY: ${EVOLUTION_API_KEY}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET}
+      DATABASE_URL: postgresql://${APP_DB_USER}:${APP_DB_PASSWORD}@postgres:5432/${APP_DB_NAME}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      EVOLUTION_BASE_URL: http://evolution:8080
+      N8N_INBOUND_WEBHOOK_URL: http://n8n:5678/webhook/omni-fluxo-01
+      TZ: America/Sao_Paulo
+    volumes:
+      - media_data:/data/media
+    networks: [backend, edge]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  worker:
+    profiles: [app]
+    image: omnichannel/api:${APP_VERSION}
+    command: ["node", "dist/worker.js"]
+    <<: *default-restart
+    logging: *default-logging
+    depends_on:
+      api: { condition: service_healthy }
+    environment:
+      NODE_ENV: production
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY}
+      EVOLUTION_API_KEY: ${EVOLUTION_API_KEY}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET}
+      DATABASE_URL: postgresql://${APP_DB_USER}:${APP_DB_PASSWORD}@postgres:5432/${APP_DB_NAME}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      EVOLUTION_BASE_URL: http://evolution:8080
+      N8N_INBOUND_WEBHOOK_URL: http://n8n:5678/webhook/omni-fluxo-01
+      WORKER_HEALTH_PORT: 3002
+      TZ: America/Sao_Paulo
+    volumes:
+      - media_data:/data/media
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+
+  # ---------------------------------------------------------------------------
+  # Proxy reverso interno — roteia por domínio, bloqueia rotas internas e
+  # aplica cabeçalhos de segurança. NÃO publica portas: o tráfego chega pelo túnel.
+  # ---------------------------------------------------------------------------
+  caddy:
+    image: caddy:2.11.9-alpine
+    <<: *default-restart
+    logging: *default-logging
+    environment:
+      API_DOMAIN: ${API_DOMAIN}
+      N8N_DOMAIN: ${N8N_DOMAIN}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [edge]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Cloudflare Tunnel — conexão SAINDO do computador até a Cloudflare.
+  # Nenhuma porta aberta no roteador, funciona com IP dinâmico, HTTPS na borda.
+  # Hostnames públicos (configurados no painel Zero Trust da Cloudflare):
+  #   API_DOMAIN -> http://caddy:80     N8N_DOMAIN -> http://caddy:80 (+ Cloudflare Access)
+  # ---------------------------------------------------------------------------
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    <<: *default-restart
+    logging: *default-logging
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+      TUNNEL_METRICS: 127.0.0.1:2000
+    depends_on:
+      caddy: { condition: service_healthy }
+    networks: [edge]
+    healthcheck:
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:2000", "ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ---------------------------------------------------------------------------
+  # Backup diário do PostgreSQL (+ volumes de n8n, Evolution e mídia)
+  # ---------------------------------------------------------------------------
+  backup:
+    build:
+      context: ./backup
+    image: omnichannel/backup:1
+    pull_policy: build
+    <<: *default-restart
+    logging: *default-logging
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_SUPERUSER}
+      PGPASSWORD: ${POSTGRES_SUPERUSER_PASSWORD}
+      BACKUP_DATABASES: "${APP_DB_NAME} ${N8N_DB_NAME} ${EVOLUTION_DB_NAME}"
+      BACKUP_CRON: ${BACKUP_CRON}
+      BACKUP_KEEP_DAILY: ${BACKUP_KEEP_DAILY}
+      BACKUP_KEEP_WEEKLY: ${BACKUP_KEEP_WEEKLY}
+      BACKUP_ENCRYPTION_RECIPIENT: ${BACKUP_ENCRYPTION_RECIPIENT}
+      TZ: America/Sao_Paulo
+    volumes:
+      - ${BACKUP_HOST_DIR}:/backups
+      - n8n_data:/volumes/n8n_data:ro
+      - evolution_instances:/volumes/evolution_instances:ro
+      - media_data:/volumes/media_data:ro
+    networks: [backend]
+    healthcheck:
+      # falha se o último backup bem-sucedido tiver mais de 26 horas
+      test: ["CMD-SHELL", "find /backups/.last_success -mmin -1560 | grep -q ."]
+      interval: 1h
+      timeout: 10s
+      retries: 1
+      start_period: 26h
+
+networks:
+  # rede interna: bancos, filas, Evolution, back-end. Sem acesso de entrada externo.
+  backend:
+    internal: false   # Evolution e n8n precisam sair para a internet (WhatsApp, IA, APIs)
+  # rede do proxy: Caddy <-> web, api, n8n
+  edge:
+
+volumes:
+  postgres_data:
+  redis_data:
+  evolution_instances:
+  n8n_data:
+  media_data:
+  caddy_data:
+  caddy_config:
