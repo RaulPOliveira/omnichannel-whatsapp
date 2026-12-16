@@ -67,7 +67,13 @@ docker compose up -d                 # infraestrutura
 docker compose ps                    # aguarde todos "healthy" (1 a 2 minutos)
 ```
 
-A partir da Fase 4: `docker compose --profile app up -d` (inclui api e worker).
+A partir da Fase 3, suba também o back-end (api e worker), que é construído no próprio computador:
+
+```bash
+docker compose --profile app up -d --build
+```
+
+A API aplica as migrações do banco sozinha ao iniciar. Próximos passos: [conectar-numero.md](conectar-numero.md).
 
 ## 6. Conferir
 

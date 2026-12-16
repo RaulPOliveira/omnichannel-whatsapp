@@ -15,8 +15,9 @@ primeiro atendimento automatizado (n8n + IA) e equipes de vendas e pós-venda as
 ## Estado atual
 
 - [x] Fase 1 — Arquitetura (aprovada em 15/12/2026)
-- [ ] Fase 2 — Infraestrutura (`infra/`, guias em `docs/operacao/`)
-- [ ] Fases 3 a 9
+- [x] Fase 2 — Infraestrutura (`infra/`, guias em `docs/operacao/`) — entregue; instalação no computador dedicado pendente
+- [ ] Fase 3 — Integração com a Evolution API (`apps/api`) — em validação
+- [ ] Fases 4 a 9
 
 ## Estrutura
 
@@ -33,6 +34,23 @@ docs/           arquitetura, operação, decisões (ADR)
 
 Instalação no computador dedicado: [docs/operacao/instalacao-ubuntu.md](docs/operacao/instalacao-ubuntu.md).
 Acesso externo (painel na Vercel → back-end): [docs/operacao/cloudflare-tunnel.md](docs/operacao/cloudflare-tunnel.md).
+Conectar um número e testar a Fase 3: [docs/operacao/conectar-numero.md](docs/operacao/conectar-numero.md).
+
+## Desenvolvimento
+
+Requer Node.js 26 e pnpm 12.29.0 (`npm install -g pnpm@12.29.0`).
+
+```bash
+pnpm install
+pnpm build          # gera o cliente Prisma e compila (exige DATABASE_URL definida; qualquer valor serve)
+pnpm typecheck
+pnpm test:unit
+# integração: PostgreSQL e Redis descartáveis
+TEST_DATABASE_URL=postgresql://... TEST_REDIS_URL=redis://.../1 pnpm test:integration
+```
+
+O CI (`.github/workflows/ci.yml`) roda tudo isso a cada pull request, aplica as migrações num banco
+limpo, confere se o schema e as migrações batem e constrói a imagem Docker da API.
 
 Regras que nunca mudam: o BOT só responde quando `key.fromMe = false`, nunca inicia conversa,
 e o PostgreSQL é a fonte de verdade (o n8n consulta o back-end). Ver [docs/arquitetura.md](docs/arquitetura.md).

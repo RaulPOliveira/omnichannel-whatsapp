@@ -41,3 +41,21 @@ foi revisado e aprovado em 15/12/2026. Este arquivo guarda o resumo das decisõe
   (+ `sender` em eventos de mensagem).
 - `CORS_ORIGIN` precisa ser `*`: com uma lista, a Evolution recusa chamadas servidor-a-servidor
   (sem cabeçalho Origin) com "Not allowed by CORS".
+
+## Implementado na Fase 3 (integração com a Evolution API)
+
+- Fluxo: Evolution → `POST /webhooks/evolution/:instanceId` (rede interna, JWT por número) →
+  `webhook_events` → fila `evolution-events` → worker → `contacts` / `conversations` / `messages`.
+- Envio: `enqueueOutbound` (única porta de saída, aplica as regras) → `outbound_messages` → fila
+  `outbound-messages` → Evolution (`sendText`, `sendMedia`, `sendWhatsAppAudio`).
+- Origem das mensagens fromMe: se o ID está em `outbound_messages`, foi o sistema (painel/BOT);
+  senão, foi digitada no celular (`ATENDENTE_CELULAR`). Se o eco chega antes da resposta do envio,
+  o evento espera e é reprocessado.
+- Histórico de conexão grava só mudanças de estado (sem internet a Evolution repete "connecting"
+  dezenas de vezes por minuto — observado no teste ponta a ponta).
+- Retenção: o payload bruto de webhooks já processados é apagado após 30 dias
+  (`WEBHOOK_EVENTS_RETENTION_DAYS`); as mensagens ficam em `messages`.
+- Recuperação: a cada minuto o worker reenfileira eventos e envios que ficaram para trás
+  (Redis fora do ar, queda do worker). Envio travado em "enviando" vira falha "resultado incerto",
+  nunca é repetido às cegas.
+- Autenticação das rotas `/v1`: token temporário `ADMIN_API_TOKEN` até o login da Fase 4.
