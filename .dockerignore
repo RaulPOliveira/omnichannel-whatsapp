@@ -1,0 +1,11 @@
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+!**/.env.example
+.git
+infra
+docs
+n8n
+packages/db/src/generated
+apps/web

@@ -3,9 +3,17 @@
   "private": true,
   "description": "Plataforma de atendimento omnichannel WhatsApp",
   "packageManager": "pnpm@12.29.0",
-  "engines": { "node": ">=26" },
+  "engines": {
+    "node": ">=26"
+  },
   "scripts": {
     "db:validate": "pnpm --filter @omni/db validate",
-    "db:generate": "pnpm --filter @omni/db generate"
+    "db:generate": "pnpm --filter @omni/db generate",
+    "build": "pnpm --filter @omni/db build && pnpm --filter @omni/api build",
+    "typecheck": "pnpm --filter @omni/api typecheck",
+    "test": "pnpm --filter @omni/api test",
+    "test:unit": "pnpm --filter @omni/api test:unit",
+    "test:integration": "pnpm --filter @omni/api test:integration",
+    "db:migrate:deploy": "pnpm --filter @omni/db migrate:deploy"
   }
 }
